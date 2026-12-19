@@ -1,4 +1,4 @@
-// Exact asset URLs and film engine for Ember & Bun
+// Scroll film engine for Developed by KUNAL
 
 export const ASSETS = {
   clipA:
@@ -72,16 +72,20 @@ const easeOutCubic = (t: number): number => 1 - Math.pow(1 - t, 3);
 function setVis(el: HTMLElement | null, opacity: number): void {
   if (!el) return;
   const o = clamp(opacity);
-  el.style.opacity = o <= 0.001 ? '0' : o.toFixed(4);
-  el.style.visibility = o <= 0.001 ? 'hidden' : 'visible';
+  const hidden = o <= 0.001;
+  const nextOp = hidden ? '0' : o.toFixed(3);
+  const nextVis = hidden ? 'hidden' : 'visible';
+  if (el.style.opacity !== nextOp) el.style.opacity = nextOp;
+  if (el.style.visibility !== nextVis) el.style.visibility = nextVis;
 }
 
-function createWorkerScript(): string {
+function createWorkerScript(outW: number, outH: number, quality: number): string {
   return `
     self.importScripts('${ASSETS.mp4box}');
 
-    const OUT_W = 1600;
-    const OUT_H = 900;
+    const OUT_W = ${outW};
+    const OUT_H = ${outH};
+    const QUALITY = ${quality};
     const FPS = ${FPS};
     const canvasPool = [];
 
@@ -91,7 +95,7 @@ function createWorkerScript(): string {
     }
 
     function releaseCanvas(c) {
-      if (canvasPool.length < 6) canvasPool.push(c);
+      if (canvasPool.length < 4) canvasPool.push(c);
     }
 
     async function decodeClip(key, url) {
@@ -137,13 +141,18 @@ function createWorkerScript(): string {
             decoder = new VideoDecoder({
               output: (frame) => {
                 const i = Math.round((frame.timestamp / 1e6) * FPS);
+                // Clip C tail after 3.3s is never displayed — skip encoding it to save time & RAM
+                if (key === 'C' && i > ${CLIP_C_MAX_FRAME + 1}) {
+                  frame.close();
+                  return;
+                }
                 if (i > maxIndex) maxIndex = i;
                 const oc = getCanvas();
                 const ctx = oc.getContext('2d');
                 ctx.drawImage(frame, 0, 0, OUT_W, OUT_H);
                 frame.close();
 
-                const p = oc.convertToBlob({ type: 'image/jpeg', quality: 0.9 })
+                const p = oc.convertToBlob({ type: 'image/jpeg', quality: QUALITY })
                   .then((blob) => {
                     releaseCanvas(oc);
                     self.postMessage({ type: 'frame', key, i, blob });
@@ -198,7 +207,6 @@ function createWorkerScript(): string {
       if (!decoder) throw new Error('Decoder not initialized for ' + key);
       if (decoderError) throw decoderError;
 
-      // Flush decoder and wait for all JPEG conversions
       await decoder.flush();
       await Promise.all(pendingBlobs);
       decoder.close();
@@ -248,20 +256,22 @@ export function mountScrollEngine(els: EngineElements): () => void {
   const maskCanvas = document.createElement('canvas');
   const maskCtx = maskCanvas.getContext('2d');
 
-  // Viewport dimensions
-  let W = window.innerWidth;
-  let H = window.innerHeight;
+  // Lock dimensions strictly to #stage so 100svh mobile Chrome URL bar collapse NEVER squishes canvas!
+  let W = els.stage.clientWidth || window.innerWidth;
+  let H = els.stage.clientHeight || window.innerHeight;
   let dpr = Math.min(window.devicePixelRatio || 1, 2);
   let u = 1;
   let isMobile = W <= 820;
   let scrollSpan = 6 * H;
+  let cachedS3tHeight = 200;
+  let plateRect = { px: 0, py: 0, pw: 1, ph: 1 };
 
   // Reduced motion
   const prefersReduced =
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // Film frame storage: JPEG blobs per clip + shared 60-entry ImageBitmap LRU cache
+  // Frame storage: JPEG blobs per clip + shared 60-entry LRU + pinned key transition bitmaps
   const blobs: Record<ClipKey, Map<number, Blob>> = {
     A: new Map(),
     B: new Map(),
@@ -270,6 +280,17 @@ export function mountScrollEngine(els: EngineElements): () => void {
   const maxDecoded: Record<ClipKey, number> = { A: -1, B: -1, C: -1 };
   const clipDone: Record<ClipKey, boolean> = { A: false, B: false, C: false };
   const clipResolve: Partial<Record<ClipKey, () => void>> = {};
+
+  // Pinned bitmaps are NEVER evicted from memory, eliminating flicker & wrong-clip fallbacks!
+  const pinned: {
+    A_last: ImageBitmap | null;
+    B_last: ImageBitmap | null;
+    C_final: ImageBitmap | null;
+  } = {
+    A_last: null,
+    B_last: null,
+    C_final: null,
+  };
 
   const lru = new Map<string, ImageBitmap>();
   const inflight = new Set<string>();
@@ -302,10 +323,60 @@ export function mountScrollEngine(els: EngineElements): () => void {
   let prevS = 0;
   let scrollDir = 1;
 
-  // Resize & CSS unit sync
+  // Avoid redundant DOM style writes every frame
+  let lastPlateOp = '';
+  let lastPlateVis = '';
+  let lastActiveDash = -1;
+
+  function computePlateRect(): { px: number; py: number; pw: number; ph: number } {
+    if (!isMobile) {
+      const pw = 1440 * u;
+      const ph = 810 * u;
+      return {
+        px: (W - pw) / 2,
+        py: (H - ph) / 2,
+        pw,
+        ph,
+      };
+    }
+    const pw = 1.04 * W;
+    const ph = (pw * 9) / 16;
+    const s3Bottom = 84 + cachedS3tHeight;
+    const spaceTop = s3Bottom + 24;
+    const spaceBottom = H - 70;
+    const py = spaceTop + (spaceBottom - spaceTop - ph) / 2;
+    return {
+      px: (W - pw) / 2,
+      py,
+      pw,
+      ph,
+    };
+  }
+
+  function applyPlateAndTagLayout(): void {
+    plateRect = computePlateRect();
+    els.plate.style.left = `${plateRect.px}px`;
+    els.plate.style.top = `${plateRect.py}px`;
+    els.plate.style.width = `${plateRect.pw}px`;
+    els.plate.style.height = `${plateRect.ph}px`;
+
+    LINEUP_TAGS.forEach((tag, i) => {
+      const el = els.tagEls[i];
+      if (!el) return;
+      el.style.left = `${plateRect.px + tag.x * plateRect.pw}px`;
+      el.style.top = `${plateRect.py + tag.y * plateRect.ph}px`;
+    });
+  }
+
+  function measureS3tHeight(): void {
+    const h = els.s3t.getBoundingClientRect().height;
+    if (h > 0) cachedS3tHeight = h;
+  }
+
   function resize(): void {
-    W = window.innerWidth;
-    H = window.innerHeight;
+    // Always read #stage dimensions so canvas buffer matches CSS 100svh 1:1 with zero squish
+    W = els.stage.clientWidth || window.innerWidth;
+    H = els.stage.clientHeight || window.innerHeight;
     isMobile = W <= 820;
     u = isMobile ? 1 : Math.min(W / 1440, H / 810);
     dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -326,42 +397,9 @@ export function mountScrollEngine(els: EngineElements): () => void {
       maskCanvas.height = ch;
     }
 
-    positionPlate();
+    measureS3tHeight();
+    applyPlateAndTagLayout();
     layoutLabelsStatic();
-  }
-
-  function getPlateRect(): { px: number; py: number; pw: number; ph: number } {
-    if (!isMobile) {
-      const pw = 1440 * u;
-      const ph = 810 * u;
-      return {
-        px: (W - pw) / 2,
-        py: (H - ph) / 2,
-        pw,
-        ph,
-      };
-    }
-    const pw = 1.04 * W;
-    const ph = (pw * 9) / 16;
-    const s3Rect = els.s3t.getBoundingClientRect();
-    const s3Bottom = s3Rect.height > 0 ? 84 + s3Rect.height : 200;
-    const spaceTop = s3Bottom + 24;
-    const spaceBottom = H - 70;
-    const py = spaceTop + (spaceBottom - spaceTop - ph) / 2;
-    return {
-      px: (W - pw) / 2,
-      py,
-      pw,
-      ph,
-    };
-  }
-
-  function positionPlate(): void {
-    const { px, py, pw, ph } = getPlateRect();
-    els.plate.style.left = `${px}px`;
-    els.plate.style.top = `${py}px`;
-    els.plate.style.width = `${pw}px`;
-    els.plate.style.height = `${ph}px`;
   }
 
   function getFilmRect(s: number): { fx: number; fy: number; fw: number; fh: number } {
@@ -406,7 +444,6 @@ export function mountScrollEngine(els: EngineElements): () => void {
         if (!el || !line) return;
         const rawStart = fx + lab.mfx * fw + 7;
         const cy = fy + lab.mfy * fh;
-        // Reserve space for the longest word ("DOUBLE SMASH" ~ 108px + 7px gap + 12px margin)
         const maxWordLeft = W - 120;
         const endX = Math.min(Math.max(0.655 * W, rawStart + 16), maxWordLeft - 7);
         const startX = Math.min(rawStart, endX - 12);
@@ -415,15 +452,6 @@ export function mountScrollEngine(els: EngineElements): () => void {
         line.style.width = `${Math.max(10, endX - startX)}px`;
       });
     }
-  }
-
-  function positionTags(plateRect: { px: number; py: number; pw: number; ph: number }): void {
-    LINEUP_TAGS.forEach((tag, i) => {
-      const el = els.tagEls[i];
-      if (!el) return;
-      el.style.left = `${plateRect.px + tag.x * plateRect.pw}px`;
-      el.style.top = `${plateRect.py + tag.y * plateRect.ph}px`;
-    });
   }
 
   // LRU helpers
@@ -449,6 +477,21 @@ export function mountScrollEngine(els: EngineElements): () => void {
       lru.delete(oldestKey);
       if (oldest) oldest.close();
     }
+  }
+
+  function pinFrame(slot: 'A_last' | 'B_last' | 'C_final', blob: Blob): void {
+    createImageBitmap(blob)
+      .then((bmp) => {
+        if (destroyed) {
+          bmp.close();
+          return;
+        }
+        if (pinned[slot]) pinned[slot]?.close();
+        pinned[slot] = bmp;
+      })
+      .catch(() => {
+        // ignore
+      });
   }
 
   function requestBitmap(clip: ClipKey, idx: number): void {
@@ -483,13 +526,18 @@ export function mountScrollEngine(els: EngineElements): () => void {
 
   function getBestBitmap(clip: ClipKey, targetIdx: number): ImageBitmap | null {
     const clampedIdx = Math.max(0, Math.round(targetIdx));
+
+    // Return pinned key transition frames immediately when requested
+    if (clip === 'A' && clampedIdx >= CLIP_A_LAST && pinned.A_last) return pinned.A_last;
+    if (clip === 'B' && clampedIdx >= CLIP_B_LAST && pinned.B_last) return pinned.B_last;
+    if (clip === 'C' && clampedIdx >= CLIP_C_MAX_FRAME && pinned.C_final) return pinned.C_final;
+
     const exact = touchBitmap(`${clip}:${clampedIdx}`);
     if (exact) return exact;
 
-    // Request target right away
     requestBitmap(clip, clampedIdx);
 
-    // Draw the last decoded frame before it (never blank)
+    // Search backwards for the last decoded frame before targetIdx (within the same clip only!)
     for (let k = clampedIdx - 1; k >= 0; k--) {
       const prev = touchBitmap(`${clip}:${k}`);
       if (prev) return prev;
@@ -498,17 +546,10 @@ export function mountScrollEngine(els: EngineElements): () => void {
       }
     }
 
-    // If clip B/C has no cached frame yet, fall back to previous clip's final frame
-    if (clip === 'C') {
-      return getBestBitmap('B', CLIP_B_LAST);
-    }
-    if (clip === 'B') {
-      return getBestBitmap('A', CLIP_A_LAST);
-    }
     return null;
   }
 
-  // Fallback <video> loader (only if WebCodecs is unavailable or errors)
+  // Fallback <video> loader (only if WebCodecs is unavailable or fails)
   function enableVideoFallback(): void {
     if (useVideoFallback) return;
     useVideoFallback = true;
@@ -536,9 +577,10 @@ export function mountScrollEngine(els: EngineElements): () => void {
   function getFallbackVideoSource(clip: ClipKey, t: number): HTMLVideoElement | null {
     const v = fallbackVideos[clip];
     if (!v || v.readyState < 2) return null;
-    if (Math.abs(v.currentTime - t) > 0.04 && !v.seeking) {
+    const target = clamp(t, 0, Math.max(0, (v.duration || 4.24) - 0.01));
+    if (Math.abs(v.currentTime - target) > 0.04 && !v.seeking) {
       try {
-        v.currentTime = clamp(t, 0, Math.max(0, (v.duration || 4.24) - 0.01));
+        v.currentTime = target;
       } catch {
         // ignore seek race
       }
@@ -546,64 +588,100 @@ export function mountScrollEngine(els: EngineElements): () => void {
     return v;
   }
 
-  // Start Web Worker decoding
-  let worker: Worker | null = null;
-  let workerBlobUrl: string | null = null;
+  // Two parallel Blob Workers after Clip A: workerAB (A then B) and workerC (C in parallel!)
+  // So mobile users scrolling straight down get the cheese-poured landing frame MUCH faster.
+  const workers: Worker[] = [];
+  const workerUrls: string[] = [];
 
-  function initWorker(): void {
+  function spawnWorker(): Worker | null {
     if (
       typeof Worker === 'undefined' ||
       typeof OffscreenCanvas === 'undefined' ||
       typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder === 'undefined'
     ) {
       enableVideoFallback();
-      return;
+      return null;
     }
-
     try {
-      const blob = new Blob([createWorkerScript()], { type: 'application/javascript' });
-      workerBlobUrl = URL.createObjectURL(blob);
-      worker = new Worker(workerBlobUrl);
+      // Mobile uses 1024x576 q=0.82 (2.5x faster decode & much lower RAM), desktop stays 1600x900 q=0.90
+      const outW = isMobile ? 1024 : 1600;
+      const outH = isMobile ? 576 : 900;
+      const qual = isMobile ? 0.82 : 0.9;
+      const blob = new Blob([createWorkerScript(outW, outH, qual)], {
+        type: 'application/javascript',
+      });
+      const url = URL.createObjectURL(blob);
+      const w = new Worker(url);
+      workers.push(w);
+      workerUrls.push(url);
+
+      w.onmessage = (ev) => {
+        if (destroyed) return;
+        const msg = ev.data;
+        if (msg.type === 'frame') {
+          const key = msg.key as ClipKey;
+          const i = msg.i as number;
+          const frameBlob = msg.blob as Blob;
+          blobs[key].set(i, frameBlob);
+          if (i > maxDecoded[key]) maxDecoded[key] = i;
+
+          // Pin critical seam & landing frames permanently
+          if (key === 'A' && i === CLIP_A_LAST) pinFrame('A_last', frameBlob);
+          if (key === 'B' && i === CLIP_B_LAST) pinFrame('B_last', frameBlob);
+          if (key === 'C' && i === CLIP_C_MAX_FRAME) pinFrame('C_final', frameBlob);
+
+          // Warm early frames of Clip A immediately for instant intro playback
+          if (key === 'A' && i <= 12) requestBitmap('A', i);
+          if (key === 'A' && blobs.A.size >= CLIP_A_FRAMES) {
+            clipResolve.A?.();
+          }
+        } else if (msg.type === 'done') {
+          const key = msg.key as ClipKey;
+          clipDone[key] = true;
+          // Ensure pinned frames are set even if clip ended 1 frame short
+          if (key === 'A' && !pinned.A_last && maxDecoded.A >= 0) {
+            const b = blobs.A.get(maxDecoded.A);
+            if (b) pinFrame('A_last', b);
+          }
+          if (key === 'B' && !pinned.B_last && maxDecoded.B >= 0) {
+            const b = blobs.B.get(maxDecoded.B);
+            if (b) pinFrame('B_last', b);
+          }
+          if (key === 'C' && !pinned.C_final && maxDecoded.C >= 0) {
+            const target = Math.min(CLIP_C_MAX_FRAME, maxDecoded.C);
+            const b = blobs.C.get(target);
+            if (b) pinFrame('C_final', b);
+          }
+          clipResolve[key]?.();
+        } else if (msg.type === 'error') {
+          const key = msg.key as ClipKey;
+          if (key === 'A' && blobs.A.size === 0) {
+            enableVideoFallback();
+          }
+          clipResolve[key]?.();
+        }
+      };
+
+      w.onerror = () => {
+        if (blobs.A.size === 0) enableVideoFallback();
+        clipResolve.A?.();
+      };
+
+      return w;
     } catch {
       enableVideoFallback();
-      return;
+      return null;
     }
-
-    worker.onmessage = (ev) => {
-      if (destroyed) return;
-      const msg = ev.data;
-      if (msg.type === 'frame') {
-        const key = msg.key as ClipKey;
-        const i = msg.i as number;
-        blobs[key].set(i, msg.blob as Blob);
-        if (i > maxDecoded[key]) maxDecoded[key] = i;
-        // Warm early frames of Clip A immediately
-        if (key === 'A' && i <= 12) requestBitmap('A', i);
-        if (key === 'A' && blobs.A.size >= CLIP_A_FRAMES) {
-          clipResolve.A?.();
-        }
-      } else if (msg.type === 'done') {
-        const key = msg.key as ClipKey;
-        clipDone[key] = true;
-        clipResolve[key]?.();
-      } else if (msg.type === 'error') {
-        const key = msg.key as ClipKey;
-        if (key === 'A' && blobs.A.size === 0) {
-          enableVideoFallback();
-        }
-        clipResolve[key]?.();
-      }
-    };
-
-    worker.onerror = () => {
-      if (blobs.A.size === 0) enableVideoFallback();
-      clipResolve.A?.();
-    };
   }
 
-  function decodeClipInWorker(key: ClipKey, url: string, timeoutMs = 15000): Promise<void> {
+  function decodeOnWorker(
+    w: Worker | null,
+    key: ClipKey,
+    url: string,
+    timeoutMs: number
+  ): Promise<void> {
     return new Promise((resolve) => {
-      if (!worker || destroyed) {
+      if (!w || destroyed) {
         resolve();
         return;
       }
@@ -617,7 +695,7 @@ export function mountScrollEngine(els: EngineElements): () => void {
       };
       const timer = window.setTimeout(finish, timeoutMs);
       clipResolve[key] = finish;
-      worker.postMessage({ key, url });
+      w.postMessage({ key, url });
     });
   }
 
@@ -640,7 +718,6 @@ export function mountScrollEngine(els: EngineElements): () => void {
 
     let index = 0;
     els.revealEls.forEach((el) => {
-      // Only stagger visible elements in the active layout so delays match 150 + 80*i
       const computed = window.getComputedStyle(el);
       const isHidden = computed.display === 'none';
       const delay = isHidden ? 0 : 150 + 80 * index++;
@@ -658,7 +735,6 @@ export function mountScrollEngine(els: EngineElements): () => void {
       );
     });
 
-    // Clear failsafe after animations finish cleanly
     window.setTimeout(() => window.clearTimeout(failsafe), 2700);
   }
 
@@ -672,24 +748,36 @@ export function mountScrollEngine(els: EngineElements): () => void {
       }
     }
     if (destroyed) return;
+
+    // Re-measure s3t height now that Castoro/Jost fonts are loaded!
+    measureS3tHeight();
+    applyPlateAndTagLayout();
     triggerReveal();
 
-    initWorker();
-    if (useVideoFallback) return;
+    const workerAB = spawnWorker();
+    if (!workerAB || useVideoFallback) return;
 
-    await decodeClipInWorker('A', ASSETS.clipA, 15000);
+    // Priority 1: Clip A (intro)
+    await decodeOnWorker(workerAB, 'A', ASSETS.clipA, 12000);
     if (destroyed) return;
+
+    // Fallback to video if WebCodecs produced zero frames
+    if (blobs.A.size === 0) {
+      enableVideoFallback();
+      return;
+    }
 
     if (!prefersReduced && !introDone) {
       introStarted = true;
       introStartMs = performance.now();
     }
 
-    // Warm clip A end frame + decode B and C in the background
-    requestBitmap('A', CLIP_A_LAST);
-    await decodeClipInWorker('B', ASSETS.clipB, 45000);
-    if (destroyed) return;
-    await decodeClipInWorker('C', ASSETS.clipC, 45000);
+    // Priority 2: Decode Clip B and Clip C in parallel so neither blocks the other!
+    const workerC = spawnWorker();
+    await Promise.all([
+      decodeOnWorker(workerAB, 'B', ASSETS.clipB, 45000),
+      workerC ? decodeOnWorker(workerC, 'C', ASSETS.clipC, 45000) : Promise.resolve(),
+    ]);
   }
 
   // Lenis smooth scroll
@@ -729,7 +817,6 @@ export function mountScrollEngine(els: EngineElements): () => void {
     }
   }
 
-  // Arrow & dash handlers
   const onPrev = () => scrollToFraction(0.3, 1.2);
   const onNext = () => scrollToFraction(0.4, 1.2);
   const dashTargets = [0, 0.4, 0.88];
@@ -740,22 +827,23 @@ export function mountScrollEngine(els: EngineElements): () => void {
   els.dashButtons.forEach((btn, i) => btn.addEventListener('click', dashHandlers[i]));
 
   // Canvas drawing helpers
-  function drawFrameWithTopStretch(
+  function drawFrame(
     targetCtx: CanvasRenderingContext2D,
     src: ImageBitmap | HTMLImageElement | HTMLVideoElement,
     fx: number,
     fy: number,
     fw: number,
     fh: number,
-    alpha: number
+    alpha: number,
+    skipTopStretch: boolean
   ): void {
     if (alpha <= 0.001) return;
     targetCtx.save();
     targetCtx.globalAlpha = clamp(alpha);
     targetCtx.drawImage(src, fx, fy, fw, fh);
 
-    // Top stretch: while frame top is below page top, stretch top 2 source rows (2/900) up into the gap
-    if (fy > 0) {
+    // Top stretch ONLY in standard full-bleed mode (never inside the plinth landing mask!)
+    if (!skipTopStretch && fy > 0) {
       const sh =
         src instanceof HTMLImageElement
           ? src.naturalHeight
@@ -784,12 +872,13 @@ export function mountScrollEngine(els: EngineElements): () => void {
     fy: number,
     fw: number,
     fh: number,
-    alpha = 1
+    alpha = 1,
+    skipTopStretch = false
   ): boolean {
     if (useVideoFallback) {
       const v = getFallbackVideoSource(clip, t);
       if (v) {
-        drawFrameWithTopStretch(targetCtx, v, fx, fy, fw, fh, alpha);
+        drawFrame(targetCtx, v, fx, fy, fw, fh, alpha, skipTopStretch);
         return true;
       }
       return false;
@@ -801,17 +890,15 @@ export function mountScrollEngine(els: EngineElements): () => void {
         : Math.max(0, maxDecoded[clip]);
 
     if (blobs[clip].size === 0 && maxDecoded[clip] < 0) {
-      // Nothing decoded yet for this clip; try fallback to prior clip's final frame
-      if (clip === 'B' && blobs.A.size > 0) {
-        const prev = getBestBitmap('A', CLIP_A_LAST);
-        if (prev) {
-          drawFrameWithTopStretch(targetCtx, prev, fx, fy, fw, fh, alpha);
-          return true;
-        }
-      } else if (clip === 'C' && blobs.B.size > 0) {
-        const prev = getBestBitmap('B', CLIP_B_LAST);
-        if (prev) {
-          drawFrameWithTopStretch(targetCtx, prev, fx, fy, fw, fh, alpha);
+      // Only fall back to pinned COMPLETED frames — never mid-decode frames (squeeze bottle / exploded)!
+      if (clip === 'B' && pinned.A_last) {
+        drawFrame(targetCtx, pinned.A_last, fx, fy, fw, fh, alpha, skipTopStretch);
+        return true;
+      }
+      if (clip === 'C') {
+        const safe = pinned.B_last || pinned.A_last;
+        if (safe) {
+          drawFrame(targetCtx, safe, fx, fy, fw, fh, alpha, skipTopStretch);
           return true;
         }
       }
@@ -825,15 +912,22 @@ export function mountScrollEngine(els: EngineElements): () => void {
 
     prefetchAround(clip, i0);
 
-    const bmp0 = getBestBitmap(clip, i0);
-    if (!bmp0) return false;
+    let bmp0 = getBestBitmap(clip, i0);
+    if (!bmp0) {
+      // Safe fallback only to pinned clean frames
+      if (clip === 'B' && pinned.A_last) bmp0 = pinned.A_last;
+      else if (clip === 'C') bmp0 = pinned.B_last || pinned.A_last;
+      if (!bmp0) return false;
+      drawFrame(targetCtx, bmp0, fx, fy, fw, fh, alpha, skipTopStretch);
+      return true;
+    }
 
-    drawFrameWithTopStretch(targetCtx, bmp0, fx, fy, fw, fh, alpha);
+    drawFrame(targetCtx, bmp0, fx, fy, fw, fh, alpha, skipTopStretch);
 
     if (frac > 0.01 && i1 !== i0) {
       const bmp1 = touchBitmap(`${clip}:${i1}`);
       if (bmp1 && bmp1 !== bmp0) {
-        drawFrameWithTopStretch(targetCtx, bmp1, fx, fy, fw, fh, alpha * frac);
+        drawFrame(targetCtx, bmp1, fx, fy, fw, fh, alpha * frac, skipTopStretch);
       } else {
         requestBitmap(clip, i1);
       }
@@ -851,33 +945,57 @@ export function mountScrollEngine(els: EngineElements): () => void {
     const feather = Math.max(40, 0.04 * fw);
 
     targetCtx.fillStyle = BG_COLOR;
-    // Solid fills outside left, right, bottom edges
     if (fx > 0) targetCtx.fillRect(0, 0, fx + 1, H);
     const rightEdge = fx + fw;
     if (rightEdge < W) targetCtx.fillRect(rightEdge - 1, 0, W - rightEdge + 1, H);
     const bottomEdge = fy + fh;
     if (bottomEdge < H) targetCtx.fillRect(0, bottomEdge - 1, W, H - bottomEdge + 1);
 
-    // Left edge feather
     const lg = targetCtx.createLinearGradient(fx, 0, fx + feather, 0);
     lg.addColorStop(0, BG_COLOR);
     lg.addColorStop(1, 'rgba(17, 14, 9, 0)');
     targetCtx.fillStyle = lg;
     targetCtx.fillRect(fx, 0, feather, Math.min(H, Math.max(0, bottomEdge)));
 
-    // Right edge feather
     const rg = targetCtx.createLinearGradient(rightEdge, 0, rightEdge - feather, 0);
     rg.addColorStop(0, BG_COLOR);
     rg.addColorStop(1, 'rgba(17, 14, 9, 0)');
     targetCtx.fillStyle = rg;
     targetCtx.fillRect(rightEdge - feather, 0, feather, Math.min(H, Math.max(0, bottomEdge)));
 
-    // Bottom edge feather
     const bg = targetCtx.createLinearGradient(0, bottomEdge, 0, bottomEdge - feather);
     bg.addColorStop(0, BG_COLOR);
     bg.addColorStop(1, 'rgba(17, 14, 9, 0)');
     targetCtx.fillStyle = bg;
     targetCtx.fillRect(fx, bottomEdge - feather, fw, feather);
+  }
+
+  function getLandingBitmap(): ImageBitmap | HTMLImageElement | HTMLVideoElement | null {
+    // STRICTLY prefer Clip C's finished cheese-poured burger (never Clip B squeeze bottle or exploded stack!)
+    if (useVideoFallback) {
+      const vc = fallbackVideos.C;
+      if (vc && vc.readyState >= 2) {
+        return getFallbackVideoSource('C', CLIP_C_MAX_T);
+      }
+      return startStillReady ? startStill : null;
+    }
+
+    if (pinned.C_final) return pinned.C_final;
+
+    // If Clip C is nearly done decoding (frame >= 72), use the highest available C frame cleanly
+    if (maxDecoded.C >= 72) {
+      for (let k = Math.min(CLIP_C_MAX_FRAME, maxDecoded.C); k >= 72; k--) {
+        const b = touchBitmap(`C:${k}`);
+        if (b) return b;
+        if (blobs.C.has(k)) {
+          requestBitmap('C', k);
+        }
+      }
+    }
+
+    // While Clip C is still decoding, show the clean finished Clip A burger instead of Clip B squeeze bottle!
+    if (pinned.A_last) return pinned.A_last;
+    return startStillReady ? startStill : null;
   }
 
   function renderFrame(now: number): void {
@@ -940,36 +1058,40 @@ export function mountScrollEngine(els: EngineElements): () => void {
 
     // Placement
     const { fx, fy, fw, fh } = getFilmRect(s);
-    const plateRect = getPlateRect();
     const land = easeInOutCubic(seg(s, 0.75, 0.85));
 
-    // Plate opacity & position
+    // Plate opacity (only update style when value changes)
     const plateOp = smoothstep(seg(s, 0.765, 0.845));
-    els.plate.style.opacity = plateOp <= 0.001 ? '0' : plateOp.toFixed(4);
-    els.plate.style.visibility = plateOp <= 0.001 ? 'hidden' : 'visible';
-    positionPlate();
-    positionTags(plateRect);
+    const plateHidden = plateOp <= 0.001;
+    const nextPlateOp = plateHidden ? '0' : plateOp.toFixed(3);
+    const nextPlateVis = plateHidden ? 'hidden' : 'visible';
+    if (nextPlateOp !== lastPlateOp) {
+      els.plate.style.opacity = nextPlateOp;
+      lastPlateOp = nextPlateOp;
+    }
+    if (nextPlateVis !== lastPlateVis) {
+      els.plate.style.visibility = nextPlateVis;
+      lastPlateVis = nextPlateVis;
+    }
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     if (land <= 0.0001) {
-      // Standard full-bleed dark-stage mode
       ctx.fillStyle = BG_COLOR;
       ctx.fillRect(0, 0, W, H);
 
-      const drew = drawClipAtTime(ctx, clip, clipTime, fx, fy, fw, fh, 1);
-
+      const drew = drawClipAtTime(ctx, clip, clipTime, fx, fy, fw, fh, 1, false);
       if (!drew && startStillReady) {
-        drawFrameWithTopStretch(ctx, startStill, fx, fy, fw, fh, 1);
+        drawFrame(ctx, startStill, fx, fy, fw, fh, 1, false);
       }
 
       if (seamPrev && seamPrev.alpha > 0.001) {
-        drawClipAtTime(ctx, seamPrev.clip, seamPrev.t, fx, fy, fw, fh, seamPrev.alpha);
+        drawClipAtTime(ctx, seamPrev.clip, seamPrev.t, fx, fy, fw, fh, seamPrev.alpha, false);
       }
 
       applySideAndBottomFeather(ctx, fx, fy, fw, fh);
     } else {
-      // Landing on the TRUFFLE plinth: clear canvas so plate shows underneath, cut burger out with elliptical mask
+      // Landing on the TRUFFLE plinth: clear canvas so plate shows cleanly behind the masked dripping burger
       ctx.clearRect(0, 0, W, H);
 
       const startCx = fx + 0.493 * fw;
@@ -987,15 +1109,13 @@ export function mountScrollEngine(els: EngineElements): () => void {
       const dx = bcx - 0.493 * dw;
       const dy = bcy - 0.53 * dh;
 
-      if (maskCtx) {
+      const landSrc = getLandingBitmap();
+
+      if (maskCtx && landSrc) {
         maskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
         maskCtx.clearRect(0, 0, W, H);
         maskCtx.globalCompositeOperation = 'source-over';
-
-        const drew = drawClipAtTime(maskCtx, 'C', CLIP_C_MAX_T, dx, dy, dw, dh, 1);
-        if (!drew && startStillReady) {
-          maskCtx.drawImage(startStill, dx, dy, dw, dh);
-        }
+        maskCtx.drawImage(landSrc, dx, dy, dw, dh);
 
         const mask = clamp(land * 3);
         const radiusMul = lerp(3, 1, mask);
@@ -1016,67 +1136,75 @@ export function mountScrollEngine(els: EngineElements): () => void {
         maskCtx.fillRect(-padX, -padY, padX * 2, padY * 2);
         maskCtx.restore();
 
-        // Draw masked burger onto main canvas
         ctx.drawImage(maskCanvas, 0, 0, maskCanvas.width, maskCanvas.height, 0, 0, W, H);
       }
     }
 
-    // UI timing over scroll
-    // Section 1 blocks
+    // UI timing over scroll (skip transform writes when hidden for buttery mobile scroll)
     const s1Op = 1 - smoothstep(seg(s, 0.02, 0.085));
-    const s1Drift = seg(s, 0, 0.1) * 60 * u;
     setVis(els.s1a, s1Op);
     setVis(els.s1b, s1Op);
-    els.s1a.style.transform = `translateY(${-s1Drift}px)`;
-    els.s1b.style.transform = `translateY(${-s1Drift}px)`;
+    if (s1Op > 0.001) {
+      const s1Drift = seg(s, 0, 0.1) * 60 * u;
+      const t1 = `translateY(${-s1Drift}px)`;
+      els.s1a.style.transform = t1;
+      els.s1b.style.transform = t1;
+    }
 
-    // Section 2 title
     const s2In = smoothstep(seg(s, 0.06, 0.12));
-    const s2Rise = (1 - easeOutCubic(seg(s, 0.06, 0.13))) * 26 * u;
     const s2Out = 1 - smoothstep(seg(s, 0.6, 0.72));
-    const s2ExitY = -easeInOutCubic(seg(s, 0.6, 0.72)) * 0.28 * H;
-    setVis(els.s2t, s2In * s2Out);
-    els.s2t.style.transform = `translate(-50%, ${s2Rise + s2ExitY}px)`;
+    const s2Op = s2In * s2Out;
+    setVis(els.s2t, s2Op);
+    if (s2Op > 0.001) {
+      const s2Rise = (1 - easeOutCubic(seg(s, 0.06, 0.13))) * 26 * u;
+      const s2ExitY = -easeInOutCubic(seg(s, 0.6, 0.72)) * 0.28 * H;
+      els.s2t.style.transform = `translate(-50%, ${s2Rise + s2ExitY}px)`;
+    }
 
-    // Section 2 layer labels
     const labOut = 1 - smoothstep(seg(s, 0.555, 0.585));
     els.labEls.forEach((el, i) => {
       const p = seg(s, 0.36 + 0.012 * i, 0.4 + 0.012 * i);
       const labOp = smoothstep(p) * labOut;
       setVis(el, labOp);
-      const line = els.labLines[i];
-      if (line) {
-        const lenScale = 0.2 + 0.8 * easeOutCubic(p);
-        line.style.transform = `scaleX(${lenScale.toFixed(4)})`;
+      if (labOp > 0.001) {
+        const line = els.labLines[i];
+        if (line) {
+          const lenScale = 0.2 + 0.8 * easeOutCubic(p);
+          line.style.transform = `scaleX(${lenScale.toFixed(4)})`;
+        }
       }
     });
 
-    // Arrows
     const arrowOp = smoothstep(seg(s, 0.1, 0.14)) * (1 - smoothstep(seg(s, 0.58, 0.66)));
     setVis(els.prevBtn, arrowOp);
     setVis(els.nextBtn, arrowOp);
 
-    // Dashes
     const dashOp = 1 - smoothstep(seg(s, 0.68, 0.76));
     setVis(els.dash, dashOp);
     const activeDash = s < 0.08 ? 0 : 1;
-    els.dashButtons.forEach((btn, i) => {
-      btn.classList.toggle('on', i === activeDash);
-    });
+    if (activeDash !== lastActiveDash) {
+      lastActiveDash = activeDash;
+      els.dashButtons.forEach((btn, i) => {
+        btn.classList.toggle('on', i === activeDash);
+      });
+    }
 
-    // Section 3 copy
     const s3p = seg(s, 0.8, 0.88);
     const s3Op = smoothstep(s3p);
-    const s3Rise = (1 - easeOutCubic(s3p)) * 30 * u;
     setVis(els.s3t, s3Op);
-    els.s3t.style.transform = `translateY(${s3Rise}px)`;
+    if (s3Op > 0.001) {
+      const s3Rise = (1 - easeOutCubic(s3p)) * 30 * u;
+      els.s3t.style.transform = `translateY(${s3Rise}px)`;
+    }
 
-    // Section 3 tags
     els.tagEls.forEach((el, i) => {
       const tp = seg(s, 0.83 + 0.01 * i, 0.89 + 0.01 * i);
-      setVis(el, smoothstep(tp));
-      const rise = (1 - easeOutCubic(tp)) * 10;
-      el.style.transform = `translate(-50%, ${rise}px)`;
+      const tOp = smoothstep(tp);
+      setVis(el, tOp);
+      if (tOp > 0.001) {
+        const rise = (1 - easeOutCubic(tp)) * 10;
+        el.style.transform = `translate(-50%, ${rise}px)`;
+      }
     });
   }
 
@@ -1090,6 +1218,10 @@ export function mountScrollEngine(els: EngineElements): () => void {
   // Boot
   resize();
   window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', resize);
+  const ro =
+    typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => resize()) : null;
+  ro?.observe(els.stage);
   initLenis();
   startLoadSequence();
   rafId = requestAnimationFrame(loop);
@@ -1099,6 +1231,8 @@ export function mountScrollEngine(els: EngineElements): () => void {
     cancelAnimationFrame(rafId);
     window.clearInterval(lenisPollTimer);
     window.removeEventListener('resize', resize);
+    window.removeEventListener('orientationchange', resize);
+    ro?.disconnect();
     els.prevBtn.removeEventListener('click', onPrev);
     els.nextBtn.removeEventListener('click', onNext);
     els.dashButtons.forEach((btn, i) => btn.removeEventListener('click', dashHandlers[i]));
@@ -1106,18 +1240,17 @@ export function mountScrollEngine(els: EngineElements): () => void {
       lenis.destroy();
       lenis = null;
     }
-    if (worker) {
-      worker.terminate();
-      worker = null;
-    }
-    if (workerBlobUrl) {
-      URL.revokeObjectURL(workerBlobUrl);
-      workerBlobUrl = null;
-    }
+    workers.forEach((w) => w.terminate());
+    workers.length = 0;
+    workerUrls.forEach((url) => URL.revokeObjectURL(url));
+    workerUrls.length = 0;
     for (const bmp of lru.values()) {
       bmp.close();
     }
     lru.clear();
+    if (pinned.A_last) pinned.A_last.close();
+    if (pinned.B_last) pinned.B_last.close();
+    if (pinned.C_final) pinned.C_final.close();
     Object.values(fallbackVideos).forEach((v) => {
       if (v) {
         v.pause();
