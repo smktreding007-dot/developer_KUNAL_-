@@ -721,18 +721,23 @@ export function mountScrollEngine(els: EngineElements): () => void {
       const computed = window.getComputedStyle(el);
       const isHidden = computed.display === 'none';
       const delay = isHidden ? 0 : 150 + 80 * index++;
-      el.animate(
-        [
-          { opacity: 0, transform: 'translateY(16px)' },
-          { opacity: 1, transform: 'none' },
-        ],
-        {
-          duration: 1000,
-          delay,
-          easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)',
-          fill: 'forwards',
-        }
-      );
+      if (typeof el.animate === 'function') {
+        el.animate(
+          [
+            { opacity: 0, transform: 'translateY(16px)' },
+            { opacity: 1, transform: 'none' },
+          ],
+          {
+            duration: 1000,
+            delay,
+            easing: 'cubic-bezier(0.2, 0.7, 0.2, 1)',
+            fill: 'forwards',
+          }
+        );
+      } else {
+        el.style.opacity = '1';
+        el.style.transform = 'none';
+      }
     });
 
     window.setTimeout(() => window.clearTimeout(failsafe), 2700);
@@ -1219,11 +1224,19 @@ export function mountScrollEngine(els: EngineElements): () => void {
   resize();
   window.addEventListener('resize', resize);
   window.addEventListener('orientationchange', resize);
-  const ro =
-    typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => resize()) : null;
-  ro?.observe(els.stage);
+  let ro: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    try {
+      ro = new ResizeObserver(() => resize());
+      ro.observe(els.stage);
+    } catch {
+      ro = null;
+    }
+  }
   initLenis();
-  startLoadSequence();
+  void startLoadSequence().catch(() => {
+    enableVideoFallback();
+  });
   rafId = requestAnimationFrame(loop);
 
   return () => {
